@@ -1,12 +1,16 @@
 ----------------------------- MODULE Const -----------------------------
 
-EXTENDS Naturals, FiniteSets, FiniteSetsExt
+EXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC
 
 \* State-size constants   
 CONSTANTS WindowSize,    \* The inflight window size (K)
           Drives,        \* Set this, in the cfg, to one of the drive configurations at the bottom
           Instances,     \* The app instances
           MaxAddress     \* The max writable address
+
+CONSTANT UseUnionMaxStripes,
+         UseKOverSStripeWindow,
+         UseAlg3LiteralQuorumN
 
 \* Model values
 CONSTANTS CT_IDLE, CT_INPROG, CT_DONE,
@@ -66,5 +70,16 @@ NestedStripedDriveTree ==
             [type |-> STRIPED, childDrives |-> {5, 6}]
           [] OTHER -> 
             [type |-> PRIMITIVE, childDrives |-> {}]]
+
+TwoStripedDriveTree ==
+    (0 :> [type |-> STRIPED, childDrives |-> {1, 2}]) @@
+    [d \in 1..2 |-> [type |-> PRIMITIVE, childDrives |-> {}]]
+
+QuorumOverStrippedDriveTree ==
+    (0 :> [type |-> QUORUM,  childDrives |-> {1, 2, 3}, N |-> 3, WQ |-> 2]) @@
+    (1 :> [type |-> STRIPED, childDrives |-> {4, 5}])    @@
+    (2 :> [type |-> STRIPED, childDrives |-> {6, 7}])    @@
+    (3 :> [type |-> STRIPED, childDrives |-> {8, 9}])    @@
+    [d \in 4..9 |-> [type |-> PRIMITIVE, childDrives |-> {}]]
 
 =============================================================================

@@ -405,6 +405,33 @@ AL_CheckTailResultIsRealTimeConsistent ==
             /\ \A iPrecede \in checkTail[i].completedTailsAtStart :
                     checkTail[i].tail >= checkTail[iPrecede].tail
 
+(*
+    Bug-specific invariants. Each is a single clause of the checkTail
+    contract, so a bug in the paper's algorithms shows up as a violation of
+    exactly one of them (see README.md, "Reproducing the bugs").
+*)
+
+\* INV: AL_CheckTailIncludesCompletedAppends
+\* An append that completed (was acknowledged) before the checkTail started
+\* must be below the returned tail. Violated by B1 and B4: a quorum reports
+\* an acknowledged slot as unwritten. This is the first conjunct of
+\* AL_CheckTailResultIsRealTimeConsistent, on its own.
+AL_CheckTailIncludesCompletedAppends ==
+    \A i \in Instances :
+        checkTail[i].state = CT_DONE =>
+            AL_CheckTailIncluded(i, checkTail[i].maxCompletedSlotAtStart)
+
+\* INV: AL_CheckTailPrefixIsWritten
+\* Every address below the returned tail is written in the drive. A reader
+\* that reads below the tail must not find an unwritten slot. Violated by B3:
+\* the striped tail is overstated, so unwritten slots lie below it.
+\* Written is monotonic, so this holds from completion onwards.
+AL_CheckTailPrefixIsWritten ==
+    \A i \in Instances :
+        checkTail[i].state = CT_DONE =>
+            \A addr \in Addresses :
+                AL_CheckTailIncluded(i, addr) => IsWritten(addr, 0)
+
 \*********************************************************
 \* Liveness
 \*********************************************************

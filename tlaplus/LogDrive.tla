@@ -147,6 +147,47 @@ MaybeRecordTailStop(i, d) ==
     ELSE
         UNCHANGED traceVars
 
+\* ---------------------------------------------------
+\* WINDOW HELPERS
+\* The K that each drive's weakTail is called with
+\* ---------------------------------------------------
+
+\* The drive that has d as a child. The root (0) has no parent.
+ParentDrive(d) == CHOOSE p \in DriveIDs : d \in Children(p)
+
+(*
+  The K that drive d's weakTail is called with, following the paper:
+
+  * the root gets WindowSize;
+  * a QUORUM passes its own K to each child drive (Section 3.4);
+  * a STRIPED drive passes K/S to each stripe (Algorithm 1, line 11).
+
+  With UseKOverSStripeWindow = FALSE, stripes get their parent's K instead,
+  which is the spec's original behaviour.
+*)
+RECURSIVE DriveWindow(_)
+DriveWindow(d) ==
+    IF d = 0 THEN WindowSize
+    ELSE LET p == ParentDrive(d)
+         IN IF UseKOverSStripeWindow /\ Drives[p].type = STRIPED
+            THEN DriveWindow(p) \div ChildCount(p)
+            ELSE DriveWindow(p)
+
+\* Constant-level and zero-arity, so TLC computes it once at startup rather
+\* than on every scan step.
+DriveK == [d \in DriveIDs |-> DriveWindow(d)]
+
+\* The two variant switches (declared in Const.tla).
+ASSUME /\ UseUnionMaxStripes \in BOOLEAN
+       /\ UseKOverSStripeWindow \in BOOLEAN
+       /\ UseAlg3LiteralQuorumN \in BOOLEAN
+
+\* Algorithm 1, line 10: assert K mod S = 0, at every striped level.
+ASSUME UseKOverSStripeWindow =>
+         \A d \in DriveIDs :
+            Drives[d].type = STRIPED => DriveK[d] % ChildCount(d) = 0
+
+
 \* ------------------------------------------------------------
 \* ACTIONS
 \* ------------------------------------------------------------    
@@ -229,8 +270,9 @@ LD_StartWeakTail(i) ==
     stored in weakTailRes, and the weak tail of this drive is complete.
 *)
 
-CalculateTail(observed) ==
-    LET first == MaxVal(1, MaxOrDef(observed, 0) - WindowSize + 1)
+\* window is the K this primitive's weakTail was called with (DriveK[d]).
+CalculateTail(observed, window) ==
+    LET first == MaxVal(1, MaxOrDef(observed, 0) - window + 1)
         tail == IF observed = {} THEN first ELSE Max(observed) + 1
     IN
         [N |-> tail,
@@ -244,7 +286,7 @@ ObserveOne(i, d) ==
             observed2  == IF StorageAddrWritten(addr, d)
                           THEN weakTailOp[i][d].observed \union {addr}
                           ELSE weakTailOp[i][d].observed
-            result     == CalculateTail(observed2)
+            result     == CalculateTail(observed2, DriveK[d])
         IN  IF remaining2 = {} THEN
                 /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] = [state |-> WT_DONE]]
                 /\ weakTailRes' = [weakTailRes EXCEPT ![i][d] = result]
@@ -262,8 +304,32 @@ ObserveOne(i, d) ==
 
     All child logdrives of a StripedLogDrive have completed their weak
     tail ops. Now the StripedLogDrive computes its own tail result based
-    on the child results.
-    
+    on the child results, using one of two merges:
+
+    * MergeStripes (UseUnionMaxStripes = FALSE) is the paper's Algorithm 1
+      (Appendix A.3) as published. It is unsafe: under a QUORUM parent it
+      can report an acknowledged write as a hole, violating
+      LD_WeakTailRangeGuarantee (B1). Its hole set is also not clipped
+      below N, so T can be overstated on a striped drive with no quorum
+      above it.
+    * MergeStripesUnionMax (UseUnionMaxStripes = TRUE) is a correction
+      that departs from the paper.
+
+    The paper's Section 3.3 prose describes a different merge again (the
+    max of the stripe tails plus the union of the hole sets, B2). It is not
+    modeled here.
+
+    Algorithm 1 also calls each stripe's weakTail with K/S. That is modeled
+    by UseKOverSStripeWindow (see DriveK).
+*)
+
+(*
+    MergeStripes: the paper's Algorithm 1, translated to 1-based addresses.
+    The paper's sentinel handling (seeding the min with SN, skipping stripes
+    whose N reached the local sentinel, and dropping holes at or above it)
+    is omitted: each primitive's local address space is 1..MaxAddress, so a
+    stripe never fills.
+
     * N is the min child N, where each child N is converted to this 
     parent's address space.
     From the paper:
@@ -291,15 +357,58 @@ MergeStripes(i, d) ==
      H |-> UNION {ParentAddrSet(d, stripe, weakTailRes[i][stripe].H) : 
                     stripe \in Drives[d].childDrives}]
 
+(*
+  MergeStripesUnionMax: a correction to Algorithm 1, not from the paper.
+
+  Each stripe's result says exactly which of its own local addresses are
+  written: local address a is written iff a < N /\ a \notin H. The union-max
+  merge rebuilds the parent's view from the union of those written sets.
+
+  * N is one past the highest written parent address across all stripes,
+    a MAX over stripes. Algorithm 1 takes the MIN of the stripes' N values,
+    which hides written addresses above the lowest stripe tail (B1).
+
+  * H is every parent address in the window below N that its own stripe
+    reports as unwritten. That includes addresses at or above the owning
+    stripe's N, which a plain union of stripe hole sets misses (B2), and it
+    never includes anything at or above the parent's N (the clipping issue).
+*)
+
+\* One past the highest parent address written in this stripe, or 1 if the
+\* stripe has nothing written. A child's N - 1 is always written, since N is
+\* one past its highest written address (or the bottom of an all-written
+\* prefix, for a quorum child with nothing written in its window).
+StripeTop(i, d, stripe) ==
+    LET n == weakTailRes[i][stripe].N
+    IN IF n = 1 THEN 1
+       ELSE ParentAddr(d, stripe, n - 1) + 1
+
+\* TRUE if the stripe owning parent address addr reports it unwritten.
+StripeReportsUnwritten(i, d, addr) ==
+    LET stripe    == StripeOf(addr, d)
+        localAddr == StripeAddr(addr, d)
+    IN \/ localAddr >= weakTailRes[i][stripe].N
+       \/ localAddr \in weakTailRes[i][stripe].H
+
+MergeStripesUnionMax(i, d) ==
+    LET globalN == Max({StripeTop(i, d, s) : s \in Children(d)})
+        first   == MaxVal(1, globalN - DriveK[d])
+    IN [N |-> globalN,
+        H |-> {addr \in first..(globalN - 1) :
+                   StripeReportsUnwritten(i, d, addr)}]
+
+\* UseUnionMaxStripes selects the merge (see the SUB-ACTION comment above).
 ComputeStripedWeakTail(i, d) ==
-    /\  Drives[d].type = STRIPED
+    /\ Drives[d].type = STRIPED
     /\ \A child \in Drives[d].childDrives :
-        weakTailOp[i][child].state = WT_DONE
-    /\ LET result == MergeStripes(i, d) IN
-        /\ weakTailOp' = [weakTailOp EXCEPT ![i][d].state = WT_DONE]
-        /\ weakTailRes' = [weakTailRes EXCEPT ![i][d] = result]
-        /\ MaybeRecordTailStop(i, d)
-        /\ StorageStutter
+          weakTailOp[i][child].state = WT_DONE
+    /\ LET result == IF UseUnionMaxStripes
+                     THEN MergeStripesUnionMax(i, d)
+                     ELSE MergeStripes(i, d)
+       IN /\ weakTailOp' = [weakTailOp EXCEPT ![i][d].state = WT_DONE]
+          /\ weakTailRes' = [weakTailRes EXCEPT ![i][d] = result]
+          /\ MaybeRecordTailStop(i, d)
+          /\ StorageStutter
 
 (*
     SUB-ACTION: ComputeQuorumWeakTail
@@ -338,10 +447,13 @@ ComputeGlobalStatus(i, d, driveIds, first, last) ==
 \* address is also unwritten. In TLA+, it is more efficient to compute it
 \* in terms of the highest written address + 1, or the first address in the window
 \* if all are unwritten.
+\* With UseAlg3LiteralQuorumN = TRUE, N is computed as Algorithm 3's text reads
+\* literally: the smallest address in the window with everything above it
+\* unwritten, which is the highest written address itself (B4).
 GlobalN(first, gStatus) ==
     IF \E a \in DOMAIN gStatus : gStatus[a].state = WRITTEN THEN
-        \* One past the highest written address
-        1 + CHOOSE a \in DOMAIN gStatus :
+        \* One past the highest written address (or the address itself, for B4)
+        (IF UseAlg3LiteralQuorumN THEN 0 ELSE 1) + CHOOSE a \in DOMAIN gStatus :
                   /\ gStatus[a].state = WRITTEN
                   /\ \A b \in DOMAIN gStatus :
                          gStatus[b].state = WRITTEN => b <= a
@@ -351,7 +463,7 @@ GlobalN(first, gStatus) ==
 \* TLA+ is 1-based, which alters thw window range and tail values
 MergeQuorum(i, d, completed) ==
     LET maxN      == Max({weakTailRes[i][child].N : child \in completed})
-        first     == MaxVal(1, maxN - WindowSize)
+        first     == MaxVal(1, maxN - DriveK[d])
         last      == maxN - 1
         globalStatus == ComputeGlobalStatus(i, d, completed, first, last)
         globalN   == GlobalN(first, globalStatus)
