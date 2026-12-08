@@ -2,7 +2,7 @@
 
 ## Deviations from the paper
 
-The spec departs from *The LogDrive: Composable Durability for Cloud-Based Shared Logs* (`osdi26-vickers.pdf`) in two ways. The first group is modeling choices that don't correct anything. The second group is fixes for bugs in the paper's published algorithms (documented in full in [`PAPER_BUGS.md`](PAPER_BUGS.md)).
+The spec departs from *The LogDrive: Composable Durability for Cloud-Based Shared Logs* (https://www.usenix.org/system/files/osdi26-vickers.pdf) in two ways. The first group is modeling choices that don't correct anything. The second group is fixes for bugs in the paper's published algorithms (documented in full in [`PAPER_BUGS.md`](PAPER_BUGS.md)).
 
 ### 1. Modeling deviations that are not bug fixes
 
