@@ -40,4 +40,3 @@ To check a result, run both `UseUnionMaxStripes = FALSE` (expected to fail on B1
 ### 4. Other things to know when reading the results
 
 - **`LD_WeakTailIsRealTimeConsistent` is intentionally not checked.** It is expected to fail, because the LogDrive weakTail is not linearizable. Only its third conjunct shows non-linearizability. The first two conjuncts are part of the real weakTail contract: writes that completed before the weakTail started must be reported written, and writes reported written must have started before it ended. Keeping them in the combined invariant can make TLC stop on the expected failure before it reaches a real bug like B1. `LD_WeakTailRangeGuarantee` is the invariant that catches B1 in this spec.
-- **Neither merge is the paper's prose.** `MergeStripesUnionMax` is the spec author's correction, so a pass under `UseUnionMaxStripes = TRUE` is a pass for that correction and not for the paper.

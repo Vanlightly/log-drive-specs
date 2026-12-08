@@ -1,6 +1,6 @@
 # Bugs in the Paper (`osdi26-vickers.pdf`)
 
-This document catalogs four bugs (B1–B4) found in the LogDrive algorithms in *The LogDrive: Composable Durability for Cloud-Based Shared Logs* (`osdi26-vickers.pdf`), how this spec fixes or reproduces each one, and step-by-step counterexamples (all 0-based, matching the paper). For general modeling deviations and configuration guidance, see [`README.md`](README.md).
+This document catalogs four bugs (B1–B4) found in the LogDrive algorithms in *The LogDrive: Composable Durability for Cloud-Based Shared Logs* (https://www.usenix.org/system/files/osdi26-vickers.pdf), how this spec fixes or reproduces each one, and step-by-step counterexamples (all 0-based, matching the paper). For general modeling deviations and configuration guidance, see [`README.md`](README.md).
 
 ## Summary
 
