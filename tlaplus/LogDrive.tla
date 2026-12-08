@@ -32,6 +32,15 @@ traceVars == <<writeTrace, weakTailTrace, tailTrace>>
 wtVars == <<weakTailOp, weakTailRes>>
 ldVars == <<wtVars, traceVars>>
 
+BlankTailDesc == [N |-> 0, H |-> {}]
+
+BlankWeakTailOp ==
+    [state       |-> WT_IDLE,
+     remaining   |-> {},
+     observed    |-> {},
+     result      |-> BlankTailDesc,
+     repairHoles |-> {}]
+
 \* ---------------------------------------------------
 \* STRIPED DRIVE HELPERS
 \* ---------------------------------------------------
@@ -39,23 +48,23 @@ ldVars == <<wtVars, traceVars>>
 Children(d) == Drives[d].childDrives
 ChildCount(d) == Cardinality(Children(d))
 
-\* 1-based position of child in ascending drive-ID order.
+\* 0-based position of child in ascending drive-ID order.
 ChildRank(d, child) ==
-    1 + Quantify(Children(d), LAMBDA c : c < child)
+    Quantify(Children(d), LAMBDA c : c < child)
 
 \* Returns the immediate child drive, not necessarily a PRIMITIVE.
 StripeOf(addr, d) ==
-    LET rank == ((addr - 1) % ChildCount(d)) + 1
+    LET rank == addr % ChildCount(d)
     IN CHOOSE child \in Children(d) :
             ChildRank(d, child) = rank
 
 \* Converts a drive-local addr to the selected child's local addr.
 StripeAddr(addr, d) ==
-    ((addr - 1) \div ChildCount(d)) + 1
+    addr \div ChildCount(d)
 
 \* Converts a child's local addr back to its parent's addr space.
 ParentAddr(d, child, addr) ==
-    ((addr - 1) * ChildCount(d)) + ChildRank(d, child)
+    (addr * ChildCount(d)) + ChildRank(d, child)
 
 ParentAddrSet(d, child, addrs) ==
     {ParentAddr(d, child, addr) : addr \in addrs}
@@ -83,14 +92,14 @@ WrittenAddresses ==
 
 RECURSIVE FirstHole(_)
 FirstHole(addr) ==
-    IF addr > MaxAddress
+    IF addr >= NumAddresses
     THEN Sentinel
     ELSE IF IsWritten(addr, 0)
          THEN FirstHole(addr + 1)
          ELSE addr
 
 \* The true atomic tail, required for invariants
-TrueTail == FirstHole(1)
+TrueTail == FirstHole(0)
 
 \* Convert the tail desc to the contig tail, T
 T(result) ==
@@ -117,9 +126,10 @@ RecordTrueTail ==
                           Append(tailTrace, nextTail)
 
 RecordWrite(addr) ==
-    /\ IF addr \notin DOMAIN writeTrace THEN
-            writeTrace' = writeTrace @@ 
-                            (addr :> [writesDoneAtStart |-> WrittenAddresses])
+    /\ IF ~writeTrace[addr].started THEN
+            writeTrace' = [writeTrace EXCEPT ![addr] =
+                               [started           |-> TRUE,
+                                writesDoneAtStart |-> WrittenAddresses]]
        ELSE UNCHANGED writeTrace
     /\ RecordTrueTail
     /\ UNCHANGED <<weakTailTrace>>
@@ -138,7 +148,7 @@ RecordTailStart(i) ==
     
 RecordTailStop(i) ==
     /\ weakTailTrace' = [weakTailTrace EXCEPT ![i].tailTraceStop = Len(tailTrace),
-                                              ![i].writesStartedAtEnd = DOMAIN writeTrace]
+                                              ![i].writesStartedAtEnd = {a \in Addresses : writeTrace[a].started}]
     /\ UNCHANGED <<tailTrace, writeTrace>>
 
 MaybeRecordTailStop(i, d) ==
@@ -161,15 +171,12 @@ ParentDrive(d) == CHOOSE p \in DriveIDs : d \in Children(p)
   * the root gets WindowSize;
   * a QUORUM passes its own K to each child drive (Section 3.4);
   * a STRIPED drive passes K/S to each stripe (Algorithm 1, line 11).
-
-  With UseKOverSStripeWindow = FALSE, stripes get their parent's K instead,
-  which is the spec's original behaviour.
 *)
 RECURSIVE DriveWindow(_)
 DriveWindow(d) ==
     IF d = 0 THEN WindowSize
     ELSE LET p == ParentDrive(d)
-         IN IF UseKOverSStripeWindow /\ Drives[p].type = STRIPED
+         IN IF Drives[p].type = STRIPED
             THEN DriveWindow(p) \div ChildCount(p)
             ELSE DriveWindow(p)
 
@@ -177,15 +184,30 @@ DriveWindow(d) ==
 \* than on every scan step.
 DriveK == [d \in DriveIDs |-> DriveWindow(d)]
 
+(*
+  The local addresses reachable on drive d, given global Addresses = 0..(NumAddresses - 1):
+
+  * the root gets Addresses;
+  * a QUORUM passes its address set unchanged to each child drive;
+  * a STRIPED drive passes each child only the local addresses mapped to it.
+*)
+RECURSIVE DriveAddrSet(_)
+DriveAddrSet(d) ==
+    IF d = 0 THEN Addresses
+    ELSE LET p == ParentDrive(d)
+         IN IF Drives[p].type = STRIPED
+            THEN {StripeAddr(a, p) : a \in {x \in DriveAddrSet(p) : StripeOf(x, p) = d}}
+            ELSE DriveAddrSet(p)
+
+DriveAddresses == [d \in DriveIDs |-> DriveAddrSet(d)]
+
 \* The two variant switches (declared in Const.tla).
 ASSUME /\ UseUnionMaxStripes \in BOOLEAN
-       /\ UseKOverSStripeWindow \in BOOLEAN
        /\ UseAlg3LiteralQuorumN \in BOOLEAN
 
 \* Algorithm 1, line 10: assert K mod S = 0, at every striped level.
-ASSUME UseKOverSStripeWindow =>
-         \A d \in DriveIDs :
-            Drives[d].type = STRIPED => DriveK[d] % ChildCount(d) = 0
+ASSUME \A d \in DriveIDs :
+           Drives[d].type = STRIPED => DriveK[d] % ChildCount(d) = 0
 
 
 \* ------------------------------------------------------------
@@ -227,20 +249,21 @@ LD_Write(i, addr) ==
     For invariant checking, the true atomic tail and some partial
     order info is logged. 
 
-    Note this abstract spec simply scans the entire address space, but
-    real-world implementations can use the window size to bound the
-    range of addresses that must be scanned.
+    Note this abstract spec scans each primitive's reachable local address
+    space (DriveAddresses[d]), rather than using the §3.2 read-max + window
+    scan.
 *)
 
 LD_StartWeakTail(i) ==
     /\ weakTailOp[i][0].state = WT_IDLE
-    /\ weakTailOp' = [weakTailOp EXCEPT ![i] = 
-                        [d \in DriveIDs |-> 
-                            IF Drives[d].type = PRIMITIVE 
-                            THEN [state     |-> WT_SCANNING,
-                                  remaining |-> 1..MaxAddress,
-                                  observed  |-> {}]
-                            ELSE [state |-> WT_CHILD]]]
+    /\ weakTailOp' = [weakTailOp EXCEPT ![i] =
+                        [d \in DriveIDs |->
+                            IF Drives[d].type = PRIMITIVE THEN
+                                IF DriveAddresses[d] = {}
+                                THEN [BlankWeakTailOp EXCEPT !.state = WT_DONE]
+                                ELSE [BlankWeakTailOp EXCEPT !.state = WT_SCANNING,
+                                                             !.remaining = DriveAddresses[d]]
+                            ELSE [BlankWeakTailOp EXCEPT !.state = WT_CHILD]]]
     /\ RecordTailStart(i)
     /\ StorageStutter
     /\ UNCHANGED weakTailRes
@@ -272,11 +295,11 @@ LD_StartWeakTail(i) ==
 
 \* window is the K this primitive's weakTail was called with (DriveK[d]).
 CalculateTail(observed, window) ==
-    LET first == MaxVal(1, MaxOrDef(observed, 0) - window + 1)
-        tail == IF observed = {} THEN first ELSE Max(observed) + 1
+    LET tail  == IF observed = {} THEN 0 ELSE Max(observed) + 1
+        first == MaxVal(0, tail - window)
     IN
         [N |-> tail,
-         H |-> first..tail-1 \ observed]
+         H |-> first..(tail - 1) \ observed]
 
 ObserveOne(i, d) ==
     /\ Drives[d].type = PRIMITIVE
@@ -288,7 +311,7 @@ ObserveOne(i, d) ==
                           ELSE weakTailOp[i][d].observed
             result     == CalculateTail(observed2, DriveK[d])
         IN  IF remaining2 = {} THEN
-                /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] = [state |-> WT_DONE]]
+                /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] = [BlankWeakTailOp EXCEPT !.state = WT_DONE]]
                 /\ weakTailRes' = [weakTailRes EXCEPT ![i][d] = result]
                 /\ MaybeRecordTailStop(i, d)
             ELSE
@@ -319,16 +342,14 @@ ObserveOne(i, d) ==
     max of the stripe tails plus the union of the hole sets, B2). It is not
     modeled here.
 
-    Algorithm 1 also calls each stripe's weakTail with K/S. That is modeled
-    by UseKOverSStripeWindow (see DriveK).
+    Algorithm 1 also calls each stripe's weakTail with K/S (see DriveK).
 *)
 
 (*
-    MergeStripes: the paper's Algorithm 1, translated to 1-based addresses.
+    MergeStripes: the paper's Algorithm 1.
     The paper's sentinel handling (seeding the min with SN, skipping stripes
     whose N reached the local sentinel, and dropping holes at or above it)
-    is omitted: each primitive's local address space is 1..MaxAddress, so a
-    stripe never fills.
+    is omitted as a bounded-model abstraction.
 
     * N is the min child N, where each child N is converted to this 
     parent's address space.
@@ -374,13 +395,13 @@ MergeStripes(i, d) ==
     never includes anything at or above the parent's N (the clipping issue).
 *)
 
-\* One past the highest parent address written in this stripe, or 1 if the
+\* One past the highest parent address written in this stripe, or 0 if the
 \* stripe has nothing written. A child's N - 1 is always written, since N is
 \* one past its highest written address (or the bottom of an all-written
 \* prefix, for a quorum child with nothing written in its window).
 StripeTop(i, d, stripe) ==
     LET n == weakTailRes[i][stripe].N
-    IN IF n = 1 THEN 1
+    IN IF n = 0 THEN 0
        ELSE ParentAddr(d, stripe, n - 1) + 1
 
 \* TRUE if the stripe owning parent address addr reports it unwritten.
@@ -392,7 +413,7 @@ StripeReportsUnwritten(i, d, addr) ==
 
 MergeStripesUnionMax(i, d) ==
     LET globalN == Max({StripeTop(i, d, s) : s \in Children(d)})
-        first   == MaxVal(1, globalN - DriveK[d])
+        first   == MaxVal(0, globalN - DriveK[d])
     IN [N |-> globalN,
         H |-> {addr \in first..(globalN - 1) :
                    StripeReportsUnwritten(i, d, addr)}]
@@ -439,7 +460,7 @@ ComputeGlobalStatus(i, d, driveIds, first, last) ==
             countWritten   == Quantify(driveIds, LAMBDA child : 
                                     /\ addr < weakTailRes[i][child].N
                                     /\ addr \notin weakTailRes[i][child].H)
-        IN CASE countUnwritten >= RQ(d) -> [state |-> UNWRITTEN]
+        IN CASE countUnwritten >= RQ(d) -> [state |-> UNWRITTEN, repair |-> FALSE]
              [] countWritten >= WQ(d) -> [state |-> WRITTEN, repair |-> FALSE]
              [] OTHER -> [state |-> WRITTEN, repair |-> TRUE]]
 
@@ -460,10 +481,9 @@ GlobalN(first, gStatus) ==
     ELSE
           first
 
-\* TLA+ is 1-based, which alters thw window range and tail values
 MergeQuorum(i, d, completed) ==
     LET maxN      == Max({weakTailRes[i][child].N : child \in completed})
-        first     == MaxVal(1, maxN - DriveK[d])
+        first     == MaxVal(0, maxN - DriveK[d])
         last      == maxN - 1
         globalStatus == ComputeGlobalStatus(i, d, completed, first, last)
         globalN   == GlobalN(first, globalStatus)
@@ -478,9 +498,9 @@ MergeQuorum(i, d, completed) ==
             /\ MaybeRecordTailStop(i, d)
        ELSE
             /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] =
-                                    [state       |-> WT_REPAIR,
-                                     result      |-> result,
-                                     repairHoles |-> repairSet]]
+                                    [BlankWeakTailOp EXCEPT !.state       = WT_REPAIR,
+                                                            !.result      = result,
+                                                            !.repairHoles = repairSet]]
             /\ UNCHANGED <<weakTailRes, traceVars>>
 
 ComputeQuorumWeakTail(i, d) ==
@@ -500,7 +520,7 @@ ComputeQuorumWeakTail(i, d) ==
        \* CASE 3 - In hole repair, and all holes repaired, finish the op
        \/ /\ weakTailOp[i][d].state = WT_REPAIR
           /\ \A addr \in weakTailOp[i][d].repairHoles : IsWritten(addr, d)
-          /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] = [state |-> WT_DONE]]
+          /\ weakTailOp' = [weakTailOp EXCEPT ![i][d] = [BlankWeakTailOp EXCEPT !.state = WT_DONE]]
           /\ weakTailRes' = [weakTailRes EXCEPT ![i][d] = weakTailOp[i][d].result]
           /\ MaybeRecordTailStop(i, d)
           /\ StorageStutter
@@ -640,12 +660,11 @@ LD_WeakTailIsRealTimeConsistent ==
 \* Types and type correctness
 \*********************************************************************
 
-TailDescType == [N: 1..Sentinel, H: SUBSET Addresses]
-BlankTailDesc == [N |-> 1, H |-> {}]
+TailDescType == [N: Tails, H: SUBSET Addresses]
 
 WeakTailTraceType ==
-    [tailTraceStart: Nat,
-     tailTraceStop: Nat,
+    [tailTraceStart: 0..(NumAddresses + 1),
+     tailTraceStop: 0..(NumAddresses + 1),
      writesDoneAtStart: SUBSET Addresses,
      writesStartedAtEnd: SUBSET Addresses,
      tailsDoneAtStart: SUBSET Instances]
@@ -658,31 +677,22 @@ BlankWeakTailTrace ==
      tailsDoneAtStart   |-> {}]
 
 WriteTraceEntryType ==
-    [writesDoneAtStart : SUBSET Addresses]
+    [started : BOOLEAN, writesDoneAtStart : SUBSET Addresses]
 
 WeakTailOpType ==
-    \* Idle or completed weak tail op of any drive
-    [state : {WT_IDLE, WT_DONE}]
-        \union
-    \* PRIMITIVE drive weak tail
-    [state     : {WT_SCANNING},
-     remaining : SUBSET Addresses,
-     observed  : SUBSET Addresses]
-        \union
-    \* STRIPED/QUORUM drive weak tail waiting on child drives
-    [state : {WT_CHILD}]
-        \union
-    \* QUORUM drive weak tail doing hole repair
-    [state       : {WT_REPAIR},
+    [state       : {WT_IDLE, WT_CHILD, WT_SCANNING, WT_REPAIR, WT_DONE},
+     remaining   : SUBSET Addresses,
+     observed    : SUBSET Addresses,
      result      : TailDescType,
      repairHoles : SUBSET Addresses]
      
 LD_TypeOK ==
+     /\ StorageTypeOK
      /\ weakTailOp \in [Instances -> [DriveIDs -> WeakTailOpType]]
      /\ weakTailRes \in [Instances -> [DriveIDs -> TailDescType]]
-     /\ tailTrace \in Seq(Nat)
-     /\ DOMAIN writeTrace \subseteq Addresses
-     /\ writeTrace \in [DOMAIN writeTrace -> WriteTraceEntryType]
+     /\ tailTrace \in Seq(Tails)
+     /\ Len(tailTrace) <= NumAddresses + 1
+     /\ writeTrace \in [Addresses -> WriteTraceEntryType]
      /\ weakTailTrace \in [Instances -> WeakTailTraceType]
 
 \*********************************************************************
@@ -691,12 +701,12 @@ LD_TypeOK ==
 
 LD_Init ==
     /\ StorageInit
-    /\ weakTailOp = [i \in Instances |-> 
-                        [d \in DriveIDs |-> [state |-> WT_IDLE]]]
+    /\ weakTailOp = [i \in Instances |->
+                        [d \in DriveIDs |-> BlankWeakTailOp]]
     /\ weakTailRes = [i \in Instances |-> 
                         [d \in DriveIDs |-> BlankTailDesc]]
     /\ tailTrace = <<TrueTail>>
-    /\ writeTrace = <<>>
+    /\ writeTrace = [addr \in Addresses |-> [started |-> FALSE, writesDoneAtStart |-> {}]]
     /\ weakTailTrace = [i \in Instances |-> BlankWeakTailTrace]
 
 =============================================================================

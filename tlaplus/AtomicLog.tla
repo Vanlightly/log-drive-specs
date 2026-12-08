@@ -100,7 +100,7 @@
     * N -> non-contiguous tail
 *)
 
-EXTENDS Naturals, FiniteSets, LogDrive, Storage, Const
+EXTENDS Integers, FiniteSets, LogDrive, Storage, Const
 
 VARIABLES
     appends,        \* The addresses being written or having been written per instance. 
@@ -117,13 +117,13 @@ vars == <<alVars, ldVars, storVars>>
 
 RECURSIVE FirstUncompleted(_,_)
 FirstUncompleted(seq, address) ==
-    IF address > MaxAddress \/ seq[address] /= SLOT_COMPLETED
+    IF address >= NumAddresses \/ seq[address] /= SLOT_COMPLETED
     THEN address
     ELSE FirstUncompleted(seq, address + 1)
 
-SequencerContigTail(seq) == FirstUncompleted(seq, 1)
+SequencerContigTail(seq) == FirstUncompleted(seq, 0)
 
-WindowEnd       == MinVal(windowStart + WindowSize - 1, MaxAddress)
+WindowEnd       == MinVal(windowStart + WindowSize - 1, NumAddresses - 1)
 ActiveWindow    == windowStart..WindowEnd
 LastCompletedSlot == windowStart - 1
 MinFreeSlot       == IF ~\E address \in Addresses : sequencer[address] = SLOT_FREE
@@ -197,7 +197,7 @@ WriteAppend(i, address) ==
 CompleteSlot(i, address) ==
     /\ address \in appends[i]
     /\ sequencer[address] = SLOT_ACQUIRED
-    /\ \A addr \in 1..address-1 : sequencer[addr] = SLOT_COMPLETED
+    /\ \A addr \in 0..(address - 1) : sequencer[addr] = SLOT_COMPLETED
     /\ IsWritten(address, 0)
     /\ LET seq1 == [sequencer EXCEPT ![address] = SLOT_COMPLETED] IN
         /\ sequencer' = seq1
@@ -231,9 +231,9 @@ StartCheckTail(i) ==
     /\ checkTail' = [checkTail EXCEPT ![i] =
                         [state                   |-> CT_INPROG,
                          maxCompletedSlotAtStart |-> LastCompletedSlot,
-                         minFreeSlotAtEnd        |-> 0,
+                         minFreeSlotAtEnd        |-> -1,
                          completedTailsAtStart   |-> CompletedCheckTails,
-                         tail                    |-> 0]]
+                         tail                    |-> -1]]
     /\ UNCHANGED <<appends, sequencer, windowStart>>
 
 (*
@@ -271,21 +271,21 @@ CompleteCheckTail(i) ==
 
 CheckTailType ==
     [state                   : {CT_IDLE, CT_INPROG, CT_DONE},
-     maxCompletedSlotAtStart : Addresses \union {0},
-     minFreeSlotAtEnd        : Addresses \union {0, Sentinel},
+     maxCompletedSlotAtStart : Addresses \union {-1},
+     minFreeSlotAtEnd        : Addresses \union {-1, Sentinel},
      completedTailsAtStart   : SUBSET Instances,
-     tail                    : 0..Sentinel]
+     tail                    : -1..Sentinel]
      
 BlankCheckTail ==
     [state                   |-> CT_IDLE,
-     maxCompletedSlotAtStart |-> 0,
-     minFreeSlotAtEnd        |-> 0,
+     maxCompletedSlotAtStart |-> -1,
+     minFreeSlotAtEnd        |-> -1,
      completedTailsAtStart   |-> {},
-     tail                    |-> 0]
+     tail                    |-> -1]
      
 TypeOK ==
     /\ LD_TypeOK
-    /\ windowStart \in 1..Sentinel
+    /\ windowStart \in Tails
     /\ checkTail \in [Instances -> CheckTailType]
     /\ sequencer \in [Addresses -> {SLOT_FREE, SLOT_ACQUIRED, SLOT_COMPLETED}]
     /\ appends \in [Instances -> SUBSET Addresses]     
@@ -310,10 +310,10 @@ AL_AppendLinearizationOrderIsAddressOrder ==
     \A address \in Addresses :
         \* slot acquisition is in address order
         /\ sequencer[address] /= SLOT_FREE => 
-            \A a \in 1..address : sequencer[a] /= SLOT_FREE
+            \A a \in 0..address : sequencer[a] /= SLOT_FREE
         \* slot completion is in address order
         /\ sequencer[address] = SLOT_COMPLETED => 
-            \A a \in 1..address : sequencer[a] = SLOT_COMPLETED
+            \A a \in 0..address : sequencer[a] = SLOT_COMPLETED
 
 (*
     INV: AL_CheckTailResultIsRealTimeConsistent
@@ -408,7 +408,7 @@ AL_CheckTailResultIsRealTimeConsistent ==
 (*
     Bug-specific invariants. Each is a single clause of the checkTail
     contract, so a bug in the paper's algorithms shows up as a violation of
-    exactly one of them (see README.md, "Reproducing the bugs").
+    exactly one of them (see PAPER_BUGS.md, "Reproducing the bugs").
 *)
 
 \* INV: AL_CheckTailIncludesCompletedAppends
@@ -449,7 +449,7 @@ AL_AllCheckTailsComplete ==
 Init ==
     /\ LD_Init
     /\ appends = [i \in Instances |-> {}]
-    /\ windowStart = 1
+    /\ windowStart = 0
     /\ sequencer = [address \in Addresses |-> SLOT_FREE]
     /\ checkTail = [i \in Instances |-> BlankCheckTail]
 
@@ -474,6 +474,8 @@ Fairness ==
         /\ WF_vars(StartCheckTail(i))
         /\ WF_vars(DriveCheckTail(i))
         /\ WF_vars(CompleteCheckTail(i))
+
+Symmetry == Permutations(Instances)
 
 Spec == Init /\ [][Next]_vars
 LivenessSpec == Init /\ [][Next]_vars /\ Fairness

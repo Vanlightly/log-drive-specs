@@ -1,15 +1,14 @@
 ----------------------------- MODULE Const -----------------------------
 
-EXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC
+EXTENDS Integers, FiniteSets, FiniteSetsExt, TLC
 
 \* State-size constants   
 CONSTANTS WindowSize,    \* The inflight window size (K)
           Drives,        \* Set this, in the cfg, to one of the drive configurations at the bottom
           Instances,     \* The app instances
-          MaxAddress     \* The max writable address
+          NumAddresses   \* Number of writable addresses (0..NumAddresses-1)
 
 CONSTANT UseUnionMaxStripes,
-         UseKOverSStripeWindow,
          UseAlg3LiteralQuorumN
 
 \* Model values
@@ -19,12 +18,12 @@ CONSTANTS CT_IDLE, CT_INPROG, CT_DONE,
           UNWRITTEN, WRITTEN,
           PRIMITIVE, STRIPED, QUORUM          
 
-ASSUME MaxAddress \in Nat \ {0}
+ASSUME NumAddresses \in Nat \ {0}
 ASSUME WindowSize \in Nat
 
-Addresses == 1..MaxAddress
-Sentinel == MaxAddress + 1
-Tails == 1..Sentinel
+Addresses == 0..(NumAddresses - 1)
+Sentinel == NumAddresses
+Tails == 0..Sentinel
 DriveIDs == DOMAIN Drives
 
 MaxVal(a, b) == IF a > b THEN a ELSE b
