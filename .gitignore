@@ -1,0 +1,6 @@
+*.toolbox/
+states/
+*.out
+*_TTrace_*
+.vscode/
+_apalache*
